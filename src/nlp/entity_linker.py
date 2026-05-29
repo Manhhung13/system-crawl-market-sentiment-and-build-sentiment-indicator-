@@ -11,8 +11,6 @@ from src.preprocessing.text_cleaner import clean_text, normalize_for_matching
 COMMON_AMBIGUOUS_TICKERS = {
     "CEO", "GAS", "POW", "DIG", "FIT", "TIG", "PEN", "HOT", "TNT"
 }
-
-
 @dataclass(frozen=True)
 class AliasRecord:
     ticker: str

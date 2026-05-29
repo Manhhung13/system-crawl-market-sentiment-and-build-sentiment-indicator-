@@ -129,17 +129,17 @@ CREATE_SENTIMENT_ASPECT_MARKET_VIEW_SQL = """
 DROP VIEW IF EXISTS sentiment_aspect_market_dataset CASCADE;
 
 CREATE VIEW sentiment_aspect_market_dataset AS
-WITH aspect_daily AS (
+WITH aspect_base AS (
     SELECT
-        DATE(COALESCE(a.published_at, a.crawl_at) AT TIME ZONE 'Asia/Ho_Chi_Minh') AS date,
+        DATE(
+            COALESCE(a.published_at, a.crawl_at)
+            AT TIME ZONE 'Asia/Ho_Chi_Minh'
+        ) AS article_date,
         ae.ticker,
         ea.aspect,
-        AVG(es.sentiment_score * COALESCE(es.confidence, 1.0)) AS aspect_sentiment_score,
-        AVG(es.confidence) AS avg_confidence,
-        COUNT(*) AS sample_count,
-        SUM(CASE WHEN es.sentiment_label = 'positive' THEN 1 ELSE 0 END) AS positive_count,
-        SUM(CASE WHEN es.sentiment_label = 'neutral' THEN 1 ELSE 0 END) AS neutral_count,
-        SUM(CASE WHEN es.sentiment_label = 'negative' THEN 1 ELSE 0 END) AS negative_count
+        es.sentiment_score,
+        es.confidence,
+        es.sentiment_label
     FROM entity_sentiments es
     JOIN entity_aspects ea
         ON es.entity_aspect_id = ea.id
@@ -148,10 +148,36 @@ WITH aspect_daily AS (
     JOIN articles a
         ON es.article_id = a.article_id
     WHERE es.inference_status = 'success'
+      AND COALESCE(a.published_at, a.crawl_at) IS NOT NULL
+),
+aspect_mapped AS (
+    SELECT
+        ab.*,
+        (
+            SELECT MIN(mf.date)
+            FROM market_features mf
+            WHERE mf.ticker = ab.ticker
+              AND mf.date >= ab.article_date
+        ) AS trading_date
+    FROM aspect_base ab
+),
+aspect_daily AS (
+    SELECT
+        trading_date AS date,
+        ticker,
+        aspect,
+        AVG(sentiment_score * COALESCE(confidence, 1.0)) AS aspect_sentiment_score,
+        AVG(confidence) AS avg_confidence,
+        COUNT(*) AS sample_count,
+        SUM(CASE WHEN sentiment_label = 'positive' THEN 1 ELSE 0 END) AS positive_count,
+        SUM(CASE WHEN sentiment_label = 'neutral' THEN 1 ELSE 0 END) AS neutral_count,
+        SUM(CASE WHEN sentiment_label = 'negative' THEN 1 ELSE 0 END) AS negative_count
+    FROM aspect_mapped
+    WHERE trading_date IS NOT NULL
     GROUP BY
-        DATE(COALESCE(a.published_at, a.crawl_at) AT TIME ZONE 'Asia/Ho_Chi_Minh'),
-        ae.ticker,
-        ea.aspect
+        trading_date,
+        ticker,
+        aspect
 )
 SELECT
     ad.date,

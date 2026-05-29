@@ -65,10 +65,50 @@ def build_article_ticker_sentiment(model_version: str) -> None:
 
 
 def build_daily_sentiment_index() -> None:
-    """Aggregate article+ticker sentiment into daily ticker index."""
+    """
+    Aggregate article+ticker sentiment into daily ticker index.
+
+    Logic:
+    - If article_date is a trading day, use that date.
+    - If article_date is weekend/holiday/non-trading day, map to next trading date.
+    - No intraday cutoff is used.
+    """
     engine = get_engine()
 
     sql = """
+    WITH article_base AS (
+        SELECT
+            ats.article_id,
+            ats.ticker,
+            ats.sentiment_score,
+            ats.final_sentiment,
+            ats.confidence,
+            ats.positive_count,
+            ats.neutral_count,
+            ats.negative_count,
+            tm.sector,
+            DATE(
+                COALESCE(a.published_at, a.crawl_at)
+                AT TIME ZONE 'Asia/Ho_Chi_Minh'
+            ) AS article_date
+        FROM article_ticker_sentiment ats
+        JOIN articles a
+            ON ats.article_id = a.article_id
+        LEFT JOIN ticker_master tm
+            ON ats.ticker = tm.ticker
+        WHERE COALESCE(a.published_at, a.crawl_at) IS NOT NULL
+    ),
+    article_mapped AS (
+        SELECT
+            ab.*,
+            (
+                SELECT MIN(p.date::date)
+                FROM market_prices p
+                WHERE p.ticker = ab.ticker
+                  AND p.date::date >= ab.article_date
+            ) AS trading_date
+        FROM article_base ab
+    )
     INSERT INTO daily_sentiment_index (
         date,
         ticker,
@@ -82,29 +122,26 @@ def build_daily_sentiment_index() -> None:
         avg_confidence
     )
     SELECT
-        DATE(COALESCE(a.published_at, a.crawl_at) AT TIME ZONE 'Asia/Ho_Chi_Minh') AS date,
-        ats.ticker,
-        tm.sector,
-        AVG(ats.sentiment_score * COALESCE(ats.confidence, 1.0)) AS sentiment_index,
+        trading_date AS date,
+        ticker,
+        sector,
+        AVG(sentiment_score * COALESCE(confidence, 1.0)) AS sentiment_index,
         CASE
-            WHEN AVG(ats.sentiment_score * COALESCE(ats.confidence, 1.0)) > 0.25 THEN 'positive'
-            WHEN AVG(ats.sentiment_score * COALESCE(ats.confidence, 1.0)) < -0.25 THEN 'negative'
+            WHEN AVG(sentiment_score * COALESCE(confidence, 1.0)) > 0.25 THEN 'positive'
+            WHEN AVG(sentiment_score * COALESCE(confidence, 1.0)) < -0.25 THEN 'negative'
             ELSE 'neutral'
         END AS final_sentiment,
         COUNT(*) AS article_count,
-        SUM(ats.positive_count) AS positive_count,
-        SUM(ats.neutral_count) AS neutral_count,
-        SUM(ats.negative_count) AS negative_count,
-        AVG(ats.confidence) AS avg_confidence
-    FROM article_ticker_sentiment ats
-    JOIN articles a
-        ON ats.article_id = a.article_id
-    LEFT JOIN ticker_master tm
-        ON ats.ticker = tm.ticker
+        SUM(positive_count) AS positive_count,
+        SUM(neutral_count) AS neutral_count,
+        SUM(negative_count) AS negative_count,
+        AVG(confidence) AS avg_confidence
+    FROM article_mapped
+    WHERE trading_date IS NOT NULL
     GROUP BY
-        DATE(COALESCE(a.published_at, a.crawl_at) AT TIME ZONE 'Asia/Ho_Chi_Minh'),
-        ats.ticker,
-        tm.sector
+        trading_date,
+        ticker,
+        sector
     ON CONFLICT (date, ticker)
     DO UPDATE SET
         sector = EXCLUDED.sector,
@@ -118,6 +155,9 @@ def build_daily_sentiment_index() -> None:
     """
 
     with engine.begin() as conn:
+        # Xóa dữ liệu daily cũ để tránh còn sót sentiment ở thứ Bảy/Chủ nhật
+        # từ những lần chạy trước.
+        conn.execute(text("DELETE FROM daily_sentiment_index"))
         conn.execute(text(sql))
 
 

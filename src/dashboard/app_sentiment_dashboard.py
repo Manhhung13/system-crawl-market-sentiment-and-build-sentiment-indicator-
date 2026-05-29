@@ -52,11 +52,18 @@ def read_sql(sql: str, params: dict[str, Any] | None = None) -> pd.DataFrame:
 
 
 def table_exists(table_or_view: str) -> bool:
-    """Check if table/view exists."""
+    """Check if table or view exists."""
     sql = """
     SELECT EXISTS (
         SELECT 1
         FROM information_schema.tables
+        WHERE table_schema = 'public'
+          AND table_name = :name
+
+        UNION ALL
+
+        SELECT 1
+        FROM information_schema.views
         WHERE table_schema = 'public'
           AND table_name = :name
     ) AS exists
@@ -215,24 +222,6 @@ def load_market_prices_summary() -> pd.DataFrame:
 
 
 @st.cache_data(ttl=120)
-def load_validation_csv_reports() -> dict[str, pd.DataFrame]:
-    """Load validation CSV outputs if available."""
-    output_dir = Path(os.getenv("MARKET_VALIDATION_OUTPUT_DIR", "data/processed/validation"))
-    reports: dict[str, pd.DataFrame] = {}
-
-    if not output_dir.exists():
-        return reports
-
-    for file in output_dir.glob("*.csv"):
-        try:
-            reports[file.stem] = pd.read_csv(file)
-        except Exception:
-            pass
-
-    return reports
-
-
-@st.cache_data(ttl=120)
 def load_future_date_articles() -> pd.DataFrame:
     """Detect articles whose published_at is suspiciously in the future."""
     if not table_exists("articles"):
@@ -273,14 +262,12 @@ def format_score(x: float | int | None) -> str:
 
 
 def format_date_value(value) -> str:
-    """Format date/datetime/Timestamp safely for Streamlit."""
     if pd.isna(value):
         return "-"
     return pd.to_datetime(value).strftime("%Y-%m-%d")
 
 
 def safe_int(value, default: int = 0) -> int:
-    """Convert value to int safely."""
     if pd.isna(value):
         return default
     return int(value)
@@ -292,6 +279,53 @@ def sentiment_badge(label: str) -> str:
     if label == "negative":
         return "🔴 negative"
     return "⚪ neutral"
+
+
+def apply_common_filters(
+    df: pd.DataFrame,
+    start_date,
+    end_date,
+    selected_ticker: str,
+    selected_sector: str,
+) -> pd.DataFrame:
+    """Apply sidebar filters to any dataframe with date/ticker/sector."""
+    if df.empty:
+        return df
+
+    result = df.copy()
+    result["date"] = pd.to_datetime(result["date"])
+
+    result = result[
+        (result["date"].dt.date >= start_date)
+        & (result["date"].dt.date <= end_date)
+    ]
+
+    if selected_ticker != "ALL" and "ticker" in result.columns:
+        result = result[result["ticker"] == selected_ticker]
+
+    if selected_sector != "ALL" and "sector" in result.columns:
+        result = result[result["sector"] == selected_sector]
+
+    return result
+
+
+def calculate_directional_hit_rate(df: pd.DataFrame, target_col: str) -> tuple[float | None, int]:
+    """Positive sentiment expects positive return, negative sentiment expects negative return."""
+    if df.empty or target_col not in df.columns:
+        return None, 0
+
+    directional_df = df[df["final_sentiment"].isin(["positive", "negative"])].copy()
+    directional_df = directional_df.dropna(subset=["final_sentiment", target_col])
+
+    if directional_df.empty:
+        return None, 0
+
+    directional_df["hit"] = (
+        ((directional_df["final_sentiment"] == "positive") & (directional_df[target_col] > 0))
+        | ((directional_df["final_sentiment"] == "negative") & (directional_df[target_col] < 0))
+    )
+
+    return float(directional_df["hit"].mean()), len(directional_df)
 
 
 # =========================================================
@@ -373,18 +407,13 @@ with st.sidebar:
     else:
         start_date, end_date = min_date, max_date
 
-
-filtered_df = daily_df.copy()
-filtered_df = filtered_df[
-    (filtered_df["date"].dt.date >= start_date)
-    & (filtered_df["date"].dt.date <= end_date)
-]
-
-if selected_ticker != "ALL":
-    filtered_df = filtered_df[filtered_df["ticker"] == selected_ticker]
-
-if selected_sector != "ALL":
-    filtered_df = filtered_df[filtered_df["sector"] == selected_sector]
+filtered_df = apply_common_filters(
+    daily_df,
+    start_date=start_date,
+    end_date=end_date,
+    selected_ticker=selected_ticker,
+    selected_sector=selected_sector,
+)
 
 if filtered_df.empty:
     st.warning(
@@ -453,6 +482,7 @@ with tab_overview:
                 ],
                 title="Top mã sentiment tích cực",
             )
+            fig.add_hline(y=0, line_dash="dash")
             st.plotly_chart(fig, use_container_width=True)
 
     with col_right:
@@ -477,6 +507,7 @@ with tab_overview:
                 ],
                 title="Top mã sentiment tiêu cực",
             )
+            fig.add_hline(y=0, line_dash="dash")
             st.plotly_chart(fig, use_container_width=True)
 
     st.markdown("### Sentiment trung bình theo ngành")
@@ -521,10 +552,10 @@ with tab_overview:
 with tab_ticker:
     st.subheader("Chi tiết theo mã cổ phiếu")
 
-    ticker_options = sorted(daily_df["ticker"].dropna().unique().tolist())
+    ticker_options = sorted(filtered_df["ticker"].dropna().unique().tolist())
 
     if not ticker_options:
-        st.warning("Không có ticker trong daily_sentiment_index.")
+        st.warning("Không có ticker phù hợp với bộ lọc.")
     else:
         default_ticker = (
             selected_ticker
@@ -539,7 +570,7 @@ with tab_ticker:
             key="ticker_detail_select",
         )
 
-        ticker_df = daily_df[daily_df["ticker"] == ticker].sort_values("date").copy()
+        ticker_df = filtered_df[filtered_df["ticker"] == ticker].sort_values("date").copy()
 
         if ticker_df.empty:
             st.warning("Không có dữ liệu cho mã này.")
@@ -569,6 +600,7 @@ with tab_ticker:
                 title=f"Sentiment Index theo ngày - {ticker}",
                 xaxis_title="Date",
                 yaxis_title="Sentiment index",
+                height=480,
             )
             st.plotly_chart(fig, use_container_width=True)
 
@@ -611,14 +643,24 @@ with tab_ticker:
 with tab_evidence:
     st.subheader("Explain Evidence: Vì sao model ra sentiment?")
 
+    evidence_ticker_options = ["ALL"] + sorted(filtered_df["ticker"].dropna().unique().tolist())
+
     evidence_ticker = st.selectbox(
         "Chọn mã evidence",
-        available_tickers,
-        index=available_tickers.index(selected_ticker) if selected_ticker in available_tickers else 0,
+        evidence_ticker_options,
+        index=evidence_ticker_options.index(selected_ticker)
+        if selected_ticker in evidence_ticker_options
+        else 0,
         key="evidence_ticker_select",
     )
 
-    evidence_limit = st.slider("Số evidence hiển thị", min_value=20, max_value=500, value=100, step=20)
+    evidence_limit = st.slider(
+        "Số evidence hiển thị",
+        min_value=20,
+        max_value=500,
+        value=100,
+        step=20,
+    )
 
     evidence_df = load_evidence(
         ticker=None if evidence_ticker == "ALL" else evidence_ticker,
@@ -717,7 +759,6 @@ with tab_validation:
 
     market_df = load_market_validation()
     aspect_market_df = load_aspect_market_validation()
-    reports = load_validation_csv_reports()
 
     if market_df.empty:
         st.warning(
@@ -733,107 +774,367 @@ python -m src.jobs.run_market_validation_pipeline --start-date 2025-01-01 --limi
     else:
         market_df["date"] = pd.to_datetime(market_df["date"])
 
-        v1, v2, v3, v4 = st.columns(4)
-        v1.metric("Validation rows", safe_int(len(market_df)))
-        v2.metric("Tickers", safe_int(market_df["ticker"].nunique()))
-        v3.metric("Sectors", safe_int(market_df["sector"].nunique()))
-        v4.metric("Avg confidence", format_score(market_df["avg_confidence"].mean()))
-
-        if len(market_df) < 30:
-            st.warning(
-                f"Sample size hiện chỉ có {len(market_df)} dòng. "
-                "Correlation/hit-rate chưa đủ mạnh để kết luận thống kê. "
-                "Nên crawl/fetch thêm mã và thêm dữ liệu lịch sử."
-            )
-
-        st.markdown("### Sentiment vs Forward Return")
-
-        target_col = st.selectbox(
-            "Chọn target kiểm định",
-            ["forward_return_1d", "forward_return_3d", "forward_return_5d"],
-            index=1,
+        market_filtered = apply_common_filters(
+            market_df,
+            start_date=start_date,
+            end_date=end_date,
+            selected_ticker=selected_ticker,
+            selected_sector=selected_sector,
         )
 
-        if target_col in market_df.columns:
-            fig = px.scatter(
-                market_df,
-                x="sentiment_index",
-                y=target_col,
-                color="final_sentiment",
-                hover_data=["date", "ticker", "sector", "article_count", "avg_confidence"],
-                title=f"Sentiment Index vs {target_col}",
-            )
-            fig.add_hline(y=0, line_dash="dash")
-            fig.add_vline(x=0, line_dash="dash")
-            st.plotly_chart(fig, use_container_width=True)
-
-            clean = market_df[["sentiment_index", target_col]].dropna()
-            corr = clean["sentiment_index"].corr(clean[target_col]) if len(clean) >= 3 else None
-
-            st.metric(
-                f"Correlation sentiment_index với {target_col}",
-                format_score(corr),
-            )
-
-        st.markdown("### Return trung bình theo sentiment group")
-
-        if "group_return_by_sentiment" in reports and not reports["group_return_by_sentiment"].empty:
-            st.dataframe(
-                reports["group_return_by_sentiment"],
-                use_container_width=True,
-                hide_index=True,
+        if market_filtered.empty:
+            st.warning(
+                "Không có dữ liệu validation phù hợp với bộ lọc hiện tại. "
+                "Hãy chọn lại ticker, sector hoặc khoảng ngày."
             )
         else:
-            group_df = (
-                market_df.groupby("final_sentiment", as_index=False)
-                .agg(
-                    sample_size=("ticker", "count"),
-                    avg_sentiment_index=("sentiment_index", "mean"),
-                    avg_forward_return_1d=("forward_return_1d", "mean"),
-                    avg_forward_return_3d=("forward_return_3d", "mean"),
-                    avg_forward_return_5d=("forward_return_5d", "mean"),
-                )
-            )
-            st.dataframe(group_df, use_container_width=True, hide_index=True)
+            st.markdown("### Chọn biến thị trường để kiểm định")
 
-        st.markdown("### Hit-rate")
-
-        if "hit_rate" in reports and not reports["hit_rate"].empty:
-            hit_df = reports["hit_rate"].copy()
-            st.dataframe(hit_df, use_container_width=True, hide_index=True)
-        else:
-            st.info("Chưa có hit_rate.csv.")
-
-        st.markdown("### Aspect-level validation")
-
-        if aspect_market_df.empty:
-            st.info("Chưa có dữ liệu aspect-level validation.")
-        else:
-            aspect_target = st.selectbox(
-                "Target aspect validation",
+            target_col = st.selectbox(
+                "Chọn target kiểm định",
                 ["forward_return_1d", "forward_return_3d", "forward_return_5d"],
                 index=1,
-                key="aspect_target_select",
+                help=(
+                    "forward_return_1d/3d/5d là lợi suất sau 1/3/5 phiên giao dịch, "
+                    "không phải 1/3/5 ngày lịch."
+                ),
             )
 
-            fig = px.scatter(
-                aspect_market_df,
-                x="aspect_sentiment_score",
-                y=aspect_target,
-                color="aspect",
-                hover_data=["date", "ticker", "sector", "sample_count", "avg_confidence"],
-                title=f"Aspect sentiment vs {aspect_target}",
-            )
-            fig.add_hline(y=0, line_dash="dash")
-            fig.add_vline(x=0, line_dash="dash")
-            st.plotly_chart(fig, use_container_width=True)
+            validation_clean = market_filtered[
+                [
+                    "date",
+                    "ticker",
+                    "sector",
+                    "sentiment_index",
+                    "final_sentiment",
+                    "article_count",
+                    "avg_confidence",
+                    target_col,
+                ]
+            ].dropna(subset=["sentiment_index", target_col]).copy()
 
-            if "aspect_correlation" in reports and not reports["aspect_correlation"].empty:
+            st.markdown("### Tổng quan tập kiểm định sau bộ lọc")
+
+            v1, v2, v3, v4, v5 = st.columns(5)
+            v1.metric("Validation rows", safe_int(len(validation_clean)))
+            v2.metric("Tickers", safe_int(validation_clean["ticker"].nunique()))
+            v3.metric("Sectors", safe_int(validation_clean["sector"].nunique()))
+            v4.metric("Avg confidence", format_score(validation_clean["avg_confidence"].mean()))
+            v5.metric("Avg article/day", format_score(validation_clean["article_count"].mean()))
+
+            st.caption(
+                f"Bộ lọc hiện tại: ticker={selected_ticker}, sector={selected_sector}, "
+                f"date={start_date} → {end_date}, target={target_col}"
+            )
+
+            if len(validation_clean) < 30:
+                st.warning(
+                    f"Sample size sau bộ lọc chỉ có {len(validation_clean)} dòng. "
+                    "Correlation/hit-rate chưa đủ mạnh để kết luận thống kê."
+                )
+
+            corr = (
+                validation_clean["sentiment_index"].corr(validation_clean[target_col])
+                if len(validation_clean) >= 3
+                else None
+            )
+
+            hit_rate, directional_sample = calculate_directional_hit_rate(
+                validation_clean,
+                target_col,
+            )
+
+            c1, c2, c3 = st.columns(3)
+            c1.metric(f"Correlation với {target_col}", format_score(corr))
+            c2.metric("Directional hit-rate", format_pct(hit_rate))
+            c3.metric("Directional sample", safe_int(directional_sample))
+
+            st.caption(
+                "Correlation > 0 nghĩa là sentiment_index càng cao thì forward return có xu hướng càng cao. "
+                "Hit-rate đo tỷ lệ positive đi cùng return dương và negative đi cùng return âm."
+            )
+
+            st.markdown("### Sentiment Index vs Forward Return")
+
+            if validation_clean.empty:
+                st.info("Không có dữ liệu sạch sau khi bỏ NULL/NaN.")
+            else:
+                fig = px.scatter(
+                    validation_clean,
+                    x="sentiment_index",
+                    y=target_col,
+                    color="final_sentiment",
+                    size="article_count",
+                    hover_data={
+                        "date": True,
+                        "ticker": True,
+                        "sector": True,
+                        "sentiment_index": ":.3f",
+                        target_col: ":.3%",
+                        "article_count": True,
+                        "avg_confidence": ":.3f",
+                        "final_sentiment": True,
+                    },
+                    title=f"Sentiment Index vs {target_col}",
+                )
+
+                fig.add_hline(y=0, line_dash="dash")
+                fig.add_vline(x=0, line_dash="dash")
+
+                fig.update_layout(
+                    xaxis_title="Sentiment index",
+                    yaxis_title=target_col,
+                    legend_title="Final sentiment",
+                    height=560,
+                )
+
+                st.plotly_chart(fig, use_container_width=True)
+
+                with st.expander("Cách đọc biểu đồ"):
+                    st.markdown(
+                        """
+- **Góc phải trên**: sentiment tích cực, return tương lai dương → tín hiệu đúng chiều.
+- **Góc trái dưới**: sentiment tiêu cực, return tương lai âm → tín hiệu đúng chiều.
+- **Góc phải dưới**: sentiment tích cực nhưng return âm → tín hiệu sai chiều.
+- **Góc trái trên**: sentiment tiêu cực nhưng return dương → tín hiệu sai chiều.
+- Điểm càng to nghĩa là ngày đó có nhiều bài báo hơn.
+                        """
+                    )
+
+            st.markdown("### Return trung bình theo nhóm sentiment")
+
+            if validation_clean.empty:
+                st.info("Không có dữ liệu để tính return trung bình.")
+            else:
+                group_df = (
+                    validation_clean.groupby("final_sentiment", as_index=False)
+                    .agg(
+                        sample_size=("ticker", "count"),
+                        avg_sentiment_index=("sentiment_index", "mean"),
+                        avg_forward_return=(target_col, "mean"),
+                        median_forward_return=(target_col, "median"),
+                        avg_confidence=("avg_confidence", "mean"),
+                        avg_article_count=("article_count", "mean"),
+                    )
+                    .sort_values("avg_sentiment_index", ascending=False)
+                )
+
+                g1, g2 = st.columns([1, 1])
+
+                with g1:
+                    st.dataframe(group_df, use_container_width=True, hide_index=True)
+
+                with g2:
+                    fig_group = px.bar(
+                        group_df,
+                        x="final_sentiment",
+                        y="avg_forward_return",
+                        hover_data=[
+                            "sample_size",
+                            "avg_sentiment_index",
+                            "median_forward_return",
+                            "avg_confidence",
+                            "avg_article_count",
+                        ],
+                        title=f"Avg {target_col} theo nhóm sentiment",
+                    )
+                    fig_group.add_hline(y=0, line_dash="dash")
+                    fig_group.update_layout(
+                        xaxis_title="Final sentiment",
+                        yaxis_title=f"Avg {target_col}",
+                        height=420,
+                    )
+                    st.plotly_chart(fig_group, use_container_width=True)
+
+            st.markdown("### Diễn biến sentiment và forward return theo thời gian")
+
+            if validation_clean.empty:
+                st.info("Không có dữ liệu để vẽ time series.")
+            else:
+                time_df = (
+                    validation_clean.groupby("date", as_index=False)
+                    .agg(
+                        sentiment_index=("sentiment_index", "mean"),
+                        forward_return=(target_col, "mean"),
+                        article_count=("article_count", "sum"),
+                    )
+                    .sort_values("date")
+                )
+
+                fig_time = go.Figure()
+
+                fig_time.add_trace(
+                    go.Scatter(
+                        x=time_df["date"],
+                        y=time_df["sentiment_index"],
+                        mode="lines+markers",
+                        name="Avg sentiment_index",
+                        yaxis="y1",
+                    )
+                )
+
+                fig_time.add_trace(
+                    go.Scatter(
+                        x=time_df["date"],
+                        y=time_df["forward_return"],
+                        mode="lines+markers",
+                        name=f"Avg {target_col}",
+                        yaxis="y2",
+                    )
+                )
+
+                fig_time.update_layout(
+                    title=f"Sentiment và {target_col} theo thời gian",
+                    xaxis=dict(title="Date"),
+                    yaxis=dict(title="Sentiment index"),
+                    yaxis2=dict(
+                        title=target_col,
+                        overlaying="y",
+                        side="right",
+                    ),
+                    height=480,
+                    legend=dict(orientation="h"),
+                )
+
+                st.plotly_chart(fig_time, use_container_width=True)
+
+            st.markdown("### Một số tín hiệu đúng/sai chiều nổi bật")
+
+            if validation_clean.empty:
+                st.info("Không có dữ liệu để hiển thị tín hiệu.")
+            else:
+                signal_df = validation_clean.copy()
+                signal_df["direction_result"] = "neutral_or_ignored"
+
+                signal_df.loc[
+                    (signal_df["final_sentiment"] == "positive") & (signal_df[target_col] > 0),
+                    "direction_result",
+                ] = "hit_positive"
+
+                signal_df.loc[
+                    (signal_df["final_sentiment"] == "negative") & (signal_df[target_col] < 0),
+                    "direction_result",
+                ] = "hit_negative"
+
+                signal_df.loc[
+                    (signal_df["final_sentiment"] == "positive") & (signal_df[target_col] < 0),
+                    "direction_result",
+                ] = "miss_positive"
+
+                signal_df.loc[
+                    (signal_df["final_sentiment"] == "negative") & (signal_df[target_col] > 0),
+                    "direction_result",
+                ] = "miss_negative"
+
+                show_cols = [
+                    "date",
+                    "ticker",
+                    "sector",
+                    "sentiment_index",
+                    "final_sentiment",
+                    target_col,
+                    "direction_result",
+                    "article_count",
+                    "avg_confidence",
+                ]
+
                 st.dataframe(
-                    reports["aspect_correlation"],
+                    signal_df[show_cols]
+                    .sort_values(target_col, ascending=False)
+                    .head(100),
                     use_container_width=True,
                     hide_index=True,
                 )
+
+            st.markdown("### Aspect-level validation")
+
+            if aspect_market_df.empty:
+                st.info("Chưa có dữ liệu aspect-level validation.")
+            else:
+                aspect_market_df["date"] = pd.to_datetime(aspect_market_df["date"])
+
+                aspect_filtered = apply_common_filters(
+                    aspect_market_df,
+                    start_date=start_date,
+                    end_date=end_date,
+                    selected_ticker=selected_ticker,
+                    selected_sector=selected_sector,
+                )
+
+                aspect_target = st.selectbox(
+                    "Target aspect validation",
+                    ["forward_return_1d", "forward_return_3d", "forward_return_5d"],
+                    index=["forward_return_1d", "forward_return_3d", "forward_return_5d"].index(target_col),
+                    key="aspect_target_select",
+                )
+
+                aspect_clean = aspect_filtered.dropna(
+                    subset=["aspect_sentiment_score", aspect_target]
+                ).copy()
+
+                if aspect_clean.empty:
+                    st.info("Không có dữ liệu aspect phù hợp với bộ lọc hiện tại.")
+                else:
+                    fig_aspect = px.scatter(
+                        aspect_clean,
+                        x="aspect_sentiment_score",
+                        y=aspect_target,
+                        color="aspect",
+                        size="sample_count",
+                        hover_data={
+                            "date": True,
+                            "ticker": True,
+                            "sector": True,
+                            "sample_count": True,
+                            "avg_confidence": ":.3f",
+                            "aspect_sentiment_score": ":.3f",
+                            aspect_target: ":.3%",
+                        },
+                        title=f"Aspect sentiment vs {aspect_target}",
+                    )
+
+                    fig_aspect.add_hline(y=0, line_dash="dash")
+                    fig_aspect.add_vline(x=0, line_dash="dash")
+                    fig_aspect.update_layout(
+                        xaxis_title="Aspect sentiment score",
+                        yaxis_title=aspect_target,
+                        height=560,
+                    )
+
+                    st.plotly_chart(fig_aspect, use_container_width=True)
+
+                    aspect_corr_rows = []
+
+                    for aspect, group in aspect_clean.groupby("aspect"):
+                        clean_group = group.dropna(
+                            subset=["aspect_sentiment_score", aspect_target]
+                        )
+
+                        corr_val = (
+                            clean_group["aspect_sentiment_score"].corr(clean_group[aspect_target])
+                            if len(clean_group) >= 3
+                            else None
+                        )
+
+                        aspect_corr_rows.append(
+                            {
+                                "aspect": aspect,
+                                "sample_size": len(clean_group),
+                                "correlation": corr_val,
+                                "avg_aspect_sentiment": clean_group["aspect_sentiment_score"].mean(),
+                                "avg_forward_return": clean_group[aspect_target].mean(),
+                                "avg_confidence": clean_group["avg_confidence"].mean(),
+                            }
+                        )
+
+                    aspect_corr = pd.DataFrame(aspect_corr_rows).sort_values(
+                        "correlation",
+                        ascending=False,
+                        na_position="last",
+                    )
+
+                    st.markdown("### Tương quan theo aspect sau bộ lọc")
+                    st.dataframe(aspect_corr, use_container_width=True, hide_index=True)
 
 
 # =========================================================
@@ -921,7 +1222,21 @@ FROM market_prices
 GROUP BY ticker
 ORDER BY ticker;
 
-SELECT title, published_at, crawl_at, url
+SELECT
+    date,
+    ticker,
+    sentiment_index,
+    article_count,
+    EXTRACT(DOW FROM date) AS dow
+FROM daily_sentiment_index
+WHERE EXTRACT(DOW FROM date) IN (0, 6)
+ORDER BY date DESC;
+
+SELECT
+    title,
+    published_at,
+    crawl_at,
+    url
 FROM articles
 WHERE published_at > CURRENT_DATE + INTERVAL '7 days'
 ORDER BY published_at DESC;
